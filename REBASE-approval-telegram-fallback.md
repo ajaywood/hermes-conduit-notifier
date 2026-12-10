@@ -36,6 +36,30 @@ self-arm, so a plugin loaded late still asks on the first dropped push.
 
 If upstream ever implements an equivalent, **drop this pin** (see "Abandon the fork" below).
 
+## Re-verifying after a rebase
+
+`tests/test_approval_fallback.py` (in this branch) is the test that justifies the pin, and it is the
+step to run after every rebase — it fails loudly if a rebase changes what an approval does when its
+push is dropped:
+
+```bash
+cd <checkout of this branch>
+python -m pytest --rootdir=tests tests/test_approval_fallback.py -q     # 12 passed
+```
+
+It drives the real `_pre_approval_request` hook with the suite's own fakes (a Conduit relay that
+drops, a Telegram bot that records) and pins: a dropped push asks on Telegram with the whole command
+and four choices; the tap resolves the *same* gateway wait through `calls._resolve_approval`; a push
+that went asks only through Conduit; a session the platform already shows the wait to gets no second
+prompt; a coalesced follower asks nothing; a long command offers only Deny; an answered-elsewhere
+prompt is struck off and its stale tap reaches nothing; a plugin loaded into a running gateway arms
+itself once from `_ACTIVE_RUNNER`; and the chat id never reaches a log line.
+
+The earlier end-to-end run of the same three cases against the *installed* plugin — real Telegram
+message, real tap resolving a real pending approval — was a one-off harness, not this file: it needed
+a live bot and Hermes' own approval gate, so it is not kept in the repo. These tests cover the same
+paths hermetically, which is what CI can run.
+
 ## Check what is installed
 
 ```bash
