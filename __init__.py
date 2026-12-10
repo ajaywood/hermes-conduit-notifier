@@ -16,7 +16,7 @@ from typing import Any, Iterator
 
 from hermes_constants import get_hermes_home
 
-from . import (pulse_asks, explicit_progress, bot_chat_adopt, bot_chat_desktop, browser_look, call_tool, carried_display, call_watches, calls, chat_done_tool, chat_mute, chat_on_screen, clarify_loop, client, compaction_skip, conduit_first, cron_bot_chat, cron_recovery_scope, cron_runs,
+from . import (pulse_asks, approval_fallback, explicit_progress, bot_chat_adopt, bot_chat_desktop, browser_look, call_tool, carried_display, call_watches, calls, chat_done_tool, chat_mute, chat_on_screen, clarify_loop, client, compaction_skip, conduit_first, cron_bot_chat, cron_recovery_scope, cron_runs,
                desktop_selected, forks, health_tool, helper_holds, helper_routes, hidden_silence, inbox_tool, leaked_calls, link_ask_tool, link_asks, live_activity, live_steps,
                location_tool, maps_tool, memory_scan, notify_tool, pc_control_tool, phone_tool, present_tool, profile_copies, pulse,
                quiet_turns, reactions, reply_sources, reply_speed, resume_trace, review_notices,
@@ -194,6 +194,10 @@ def register(ctx: Any) -> None:
         logger.warning("conduit_push: on_session_finalize hook unavailable; a chat closed mid-turn ends its turn "
                        "only through on_session_end", exc_info=True)
     ctx.register_hook("pre_approval_request", _pre_approval_request)
+    # A dropped approval push is asked over Telegram rather than ending in a timeout the caller
+    # reads as a refusal: a turn with no chat of its own has nowhere else for the ask to go
+    # (approval_fallback).
+    approval_fallback.install(ctx)
     # Pulse's outcome ledger: every tool call's outcome while Pulse is on.
     # Optional: a Hermes without the hook records nothing.
     try:
@@ -1467,6 +1471,12 @@ def _pre_approval_request(**kwargs: Any) -> None:
     if queued:
         # Its push went: the Bot Chat's answer to the wait needs none (notifier issue 908).
         _quietly(work_tool.wait_pushed, wait_session)
+    elif not kwargs.get("coalesced"):
+        # The push was DROPPED — a refused pairing, or a full local queue — so this wait would end
+        # in a timeout its caller reads as a refusal. Ask it over Telegram instead, which is the
+        # only way to be heard when the session has no chat of its own to show it
+        # (approval_fallback). A coalesced follower adopts its leader's answer, so it asks nothing.
+        _quietly(approval_fallback.present, session_id, _command, description)
     # With alert calls on, an approval left unanswered for a minute calls the
     # user too (#449), beside the answerable notification.
     calls.alert(session_id, "approval", description, profile=_current_profile(),
@@ -1490,6 +1500,10 @@ def _post_approval_response(**kwargs: Any) -> None:
         return  # a fork's answer is no answer to the chat's approval (_pre_approval_request)
     session_key = _text(kwargs.get("session_key"))
     calls.cancel_alerts(session_key or _text(kwargs.get("session_id")), "approval")
+    # A prompt this surface put on Telegram is struck off here when the wait was answered — or
+    # timed out — somewhere else, so a stale Approve button can't answer a later wait
+    # (approval_fallback).
+    _quietly(approval_fallback.dismiss, session_key)
     _quietly(live_activity.reporter.thinking, _text(kwargs.get("session_id")) or session_key)
     _quietly(live_steps.step, _text(kwargs.get("session_id")) or session_key, "thinking")
     _quietly(work_tool.answered, _text(kwargs.get("session_id")) or session_key)
