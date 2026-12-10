@@ -34,6 +34,7 @@ import hashlib
 import logging
 import os
 import re
+import sys
 import threading
 import uuid
 from pathlib import Path
@@ -70,6 +71,9 @@ _by_session: dict[str, set[str]] = {}
 # Every Telegram adapter wired in this process: {"bot", "loop", "adapter", "home"}. A profile with a
 # Telegram adapter appends one; ``capx`` taps arrive on whichever of them the prompt was sent through.
 _bots: list[dict[str, Any]] = []
+# ``id()`` of every Application already armed in this process: the factory at connect() and the
+# self-arm below both reach here, and PTB dispatches only the FIRST handler per group.
+_armed_apps: set[int] = set()
 
 
 def install(ctx: Any) -> None:
@@ -79,45 +83,96 @@ def install(ctx: Any) -> None:
     try:
         if callable(register):
             register("telegram", _factory)
-            return
-        register = getattr(ctx, "register_telegram_handler", None)
-        if callable(register):
-            register(_factory)
+        else:
+            register = getattr(ctx, "register_telegram_handler", None)
+            if callable(register):
+                register(_factory)
     except Exception:  # noqa: BLE001 — the fallback is best-effort; the push path is untouched
         logger.warning("conduit_push: could not arm the Telegram approval fallback", exc_info=True)
+    # A plugin installed into a RUNNING gateway loads after its Telegram adapter already connected, and
+    # the late-load re-wire only fires where the runner could subscribe it — so arm here as well.
+    _arm_from_live_gateway()
 
 
 def _factory(native: Any, adapter: Any = None) -> None:
     """Invoked at ``connect()`` with ``(native, adapter)`` — ``native`` is the live PTB ``Application``.
-
-    Keep the bot and the loop a prompt must be scheduled on, and register our own callback query
-    handler so a tap resolves the approval it was rendered for. Scoped with ``pattern=`` and put in an
-    earlier group than core's catch-all, so a tap that is not ours still reaches the core button
-    flows (the PTB SDK dispatches each group in turn and stops at the first match)."""
-    bot = getattr(native, "bot", None)
-    if bot is None:
-        return
+    The loop is the one ``connect()`` runs on, which is the one a tap and a send must be scheduled on."""
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         loop = None
-    rec = {"bot": bot, "loop": loop, "adapter": adapter, "home": _adapter_home(adapter)}
+    _arm(native, adapter, loop, source="adapter connect")
+
+
+def _arm(native: Any, adapter: Any, loop: Any, *, source: str) -> bool:
+    """Keep the bot and the loop a prompt must be scheduled on, and register our own callback query
+    handler so a tap resolves the approval it was rendered for. Scoped with ``pattern=`` and put in an
+    earlier group than core's catch-all, so a tap that is not ours still reaches the core button
+    flows (the PTB SDK dispatches each group in turn and stops at the first match).
+
+    Idempotent per ``native``: PTB dispatches only the FIRST handler of a group, and both the factory
+    and the self-arm below can reach the same Application. True when this call armed it."""
+    bot = getattr(native, "bot", None)
+    if bot is None:
+        return False
     with _lock:
-        _bots.append(rec)
+        if id(native) in _armed_apps:
+            return False
+        _armed_apps.add(id(native))
+        _bots.append({"bot": bot, "loop": loop, "adapter": adapter, "home": _adapter_home(adapter)})
     try:
         from telegram.ext import CallbackQueryHandler
         handler = CallbackQueryHandler(_on_tap, pattern=_CALLBACK_RE)
         add = getattr(native, "add_handler", None)
         if not callable(add):
-            return
+            logger.warning("conduit_push: Telegram approval fallback has no handler API; its taps stay "
+                           "unanswered, and the push a drop replaced is already over")
+            return False
         try:
             add(handler, group=-1)
         except TypeError:  # an SDK without handler groups
             add(handler)
-        logger.info("conduit_push: Telegram approval fallback armed%s",
-                    " for chat %s" % _mask(rec["home"]) if rec["home"] else "")
+        logger.info("conduit_push: Telegram approval fallback armed (%s)", source)
+        return True
     except Exception:  # noqa: BLE001 — a Hermes without PTB, or without its handler API
         logger.warning("conduit_push: Telegram approval fallback handler not wired", exc_info=True)
+        return False
+
+
+def _arm_from_live_gateway() -> int:
+    """Arm from the gateway this process serves, when the plugin loaded AFTER its Telegram adapter
+    connected: a drop must find a bot, and that late-load re-wire only fires where the runner could
+    subscribe it. The runner is reached exactly the way this plugin's chats already reach it
+    (``gateway_chats._runner``), the loop is the gateway's own, and the Application is the adapter's.
+
+    Idempotent and never raising: outside a gateway — the CLI, the dashboard, a test — this is a
+    no-op, and the push path is untouched either way. Returns how many adapters it armed now."""
+    try:
+        runner = getattr(sys.modules.get("gateway.run_api"), "_ACTIVE_RUNNER", None)
+        if runner is None:
+            return 0
+        loop = getattr(runner, "_gateway_loop", None)
+        if loop is None:
+            return 0
+        armed = 0
+        for adapter in list((getattr(runner, "adapters", None) or {}).values()):
+            if _platform_name(adapter) != "telegram":
+                continue
+            native = getattr(adapter, "_app", None)
+            if native is None:
+                continue
+            if _arm(native, adapter, loop, source="live gateway"):
+                armed += 1
+        return armed
+    except Exception:  # noqa: BLE001 — best-effort; the push path is untouched
+        logger.debug("conduit_push: no Telegram adapter to arm from the live gateway", exc_info=True)
+        return 0
+
+
+def _platform_name(adapter: Any) -> str:
+    """The platform a live adapter serves, as a token (``telegram``)."""
+    platform = getattr(adapter, "platform", None)
+    return str(getattr(platform, "value", platform) or "").strip().lower()
 
 
 def present(session_key: str, command: str, description: str) -> bool:
@@ -128,6 +183,9 @@ def present(session_key: str, command: str, description: str) -> bool:
     try:
         if not session_key or _has_own_chat(session_key):
             return False
+        # A gateway that loaded this plugin after its Telegram adapter connected arms here, so the ask
+        # below finds a bot. A no-op once the factory has armed at connect().
+        _arm_from_live_gateway()
         chat_id = _home_channel()
         if not chat_id:
             logger.info("Conduit approval push dropped for %s and no Telegram home channel is set — "
@@ -360,9 +418,3 @@ def _adapter_home(adapter: Any) -> str:
         if isinstance(value, int):
             return str(value)
     return ""
-
-
-def _mask(chat_id: str) -> str:
-    """A chat id shortened for a log line: never the whole id."""
-    text = str(chat_id or "")
-    return ("…%s" % text[-4:]) if len(text) > 4 else "…"

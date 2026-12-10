@@ -26,6 +26,14 @@ gateway approval. Nothing else in the plugin is touched. See the module docstrin
 never a second prompt for a chat that can show it itself; fail closed on the write, never fail
 silent on the ask).
 
+It arms itself two ways, both idempotent per PTB `Application`: the platform-handler factory at
+`connect()` (the normal boot path), and `_arm_from_live_gateway()` — which takes the runner the way
+`gateway_chats._runner` already does, its `_gateway_loop`, and the adapter's own `_app`. The second
+matters because the gateway's late-load re-wire (`gateway/run_plugin_rewire.py`, subscribed in
+`run_startup.py:1190`) only fires where the runner could subscribe it: install this plugin into an
+already-running gateway and the factory never runs. `install()` and `present()` both call the
+self-arm, so a plugin loaded late still asks on the first dropped push.
+
 If upstream ever implements an equivalent, **drop this pin** (see "Abandon the fork" below).
 
 ## Check what is installed
@@ -48,7 +56,7 @@ cd /opt/data/git/hermes-conduit-notifier
 git fetch upstream
 git log --oneline -5 upstream/main          # see how far upstream has moved
 
-# Replay the one patch commit on top of the new upstream main:
+# Replay the patch commit(s) on top of the new upstream main:
 git checkout approval-telegram-fallback
 git rebase upstream/main
 #   Only __init__.py can conflict, and only in those 3 small hunks. If a hunk no longer applies,
